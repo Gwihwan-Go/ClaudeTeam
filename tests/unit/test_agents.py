@@ -16,10 +16,11 @@ from claudeteam.agents.qwen_code import QwenCodeAdapter
 def test_registry_lists_known_clis_plus_kimi_and_qwen_aliases():
     """Round-85 added gemini-cli; round-101 added qwen-code (+qwen-cli
     alias). kimi-cli + qwen-cli are aliases so both forms in team.json
-    work."""
+    work. antigravity-cli added with `agy` (binary name) as its alias."""
     names = set(known_clis())
     assert names == {
         "claude-code", "codex-cli", "gemini-cli",
+        "antigravity-cli", "agy",
         "kimi-code", "kimi-cli",
         "qwen-code", "qwen-cli",
     }

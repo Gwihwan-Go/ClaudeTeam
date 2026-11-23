@@ -274,7 +274,7 @@ default_model = "opus"                        # fallback when an agent doesn't p
 session = "ClaudeTeam"                        # tmux session name
 
 [team.agents.manager]
-cli = "claude-code"                           # claude-code | codex-cli | gemini-cli | kimi-code | qwen-code
+cli = "claude-code"                           # claude-code | codex-cli | gemini-cli | antigravity-cli | kimi-code | qwen-code
 role = "团队主管"                             # rendered into identity.md
 model = "opus"
 specialty  = ["调度", "审阅"]                 # optional — manager sees this in dispatch prompt

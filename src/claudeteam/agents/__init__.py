@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from claudeteam.runtime.config import agent_cli
 
+from .antigravity_cli import AntigravityCliAdapter
 from .base import CliAdapter
 from .claude_code import ClaudeCodeAdapter
 from .codex_cli import CodexCliAdapter
@@ -11,12 +12,15 @@ from .kimi_code import KimiCodeAdapter
 from .qwen_code import QwenCodeAdapter
 
 
+_agy = AntigravityCliAdapter()
 _kimi = KimiCodeAdapter()
 _qwen = QwenCodeAdapter()
 _REGISTRY: dict[str, CliAdapter] = {
     "claude-code": ClaudeCodeAdapter(),
     "codex-cli": CodexCliAdapter(),
     "gemini-cli": GeminiCliAdapter(),
+    "antigravity-cli": _agy,
+    "agy": _agy,  # alias: the binary name
     "kimi-code": _kimi,
     "kimi-cli": _kimi,  # alias: upstream package name
     "qwen-code": _qwen,

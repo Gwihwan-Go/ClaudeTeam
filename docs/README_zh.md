@@ -144,6 +144,7 @@ claudeteam health                # 查 green/yellow/red
 | Codex CLI | `codex-cli` | `npm i -g @openai/codex` |
 | Kimi Code | `kimi-code` | `uv tool install kimi-cli` |
 | Gemini CLI | `gemini-cli` | `npm i -g @google/gemini-cli` |
+| Antigravity CLI | `antigravity-cli` (`agy`) | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` |
 | Qwen Code | `qwen-code` | `npm i -g qwen-code` |
 
 `claudeteam.toml` 例：
