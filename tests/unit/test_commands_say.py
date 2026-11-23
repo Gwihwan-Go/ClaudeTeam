@@ -534,3 +534,20 @@ def test_say_no_override_falls_through_to_global():
         assert rc == 0
         assert len(send["calls"]) == 0
         assert "silenced" in out
+
+
+def test_worker_to_user_false_silences_non_worker_prefixed_agents():
+    """2026-11-23: agents not named worker_* (marketer, pm, cline, ...)
+    used to be classified as "user", so `worker_to_user = false` never
+    silenced them. Any non-manager roster agent is a worker."""
+    team = {"agents": {
+        "manager": {"role": "团队主管"},
+        "marketer": {"role": "营销"},
+    }}
+    with isolated_env(team=team, runtime_config={"chat_id": "oc_test"}) as tmp, \
+            _fake_send() as send:
+        _toml_with_publish(tmp, worker_to_user=False)
+        rc, out, _ = run_cli(["say", "marketer", "进度", "--to", "user"])
+        assert rc == 0
+        assert len(send["calls"]) == 0
+        assert "silenced" in out

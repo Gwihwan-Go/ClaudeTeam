@@ -86,9 +86,11 @@ def test_render_argument_order_contract_present_in_manager():
 
 
 def test_render_argument_order_contract_present_in_worker():
+    """Workers only `send` (boss rule 2026-11-23: no group chat), so the
+    worker contract covers send's arg order and drops say."""
     text = identity.render("w", role="r", cli="c", model="m")
     assert "claudeteam send <recipient> <sender>" in text
-    assert "claudeteam say <agent>" in text
+    assert "claudeteam say <agent>" not in text
     assert "❌" in text and "✅" in text
 
 
@@ -101,6 +103,16 @@ def test_render_warns_against_cd_in_both_templates():
         assert "Working directory rule" in text
         assert "do NOT" in text and "cd" in text
         assert "runtime_config.json" in text
+
+
+def test_writing_and_ask_principles_in_both_templates():
+    """Boss rules 2026-11-23: concise docs (pseudocode/graphs when prose is
+    unclear) and ask-don't-guess, routed worker → manager → boss."""
+    for agent in ("manager", "w"):
+        text = identity.render(agent, role="r", cli="c", model="m")
+        assert "写文档/汇报的标准" in text and "伪代码" in text
+        assert "不确定就问，别脑补" in text
+        assert "员工问 manager" in text
 
 
 def test_team_principles_baked_into_both_templates():
@@ -300,14 +312,16 @@ def test_manager_identity_dispatch_step_uses_to_user():
     assert 'claudeteam say manager "<已派给 N 位...>" --to user' in text
 
 
-def test_worker_identity_teaches_both_to_targets():
+def test_worker_identity_forbids_group_chat():
+    """Boss rule 2026-11-23: workers never talk in the group; everything
+    goes to the manager via send, and the manager talks to the boss."""
     team = {"agents": {"worker_cc": {"cli": "claude-code", "model": "sonnet",
                                       "role": "员工"}}}
     with isolated_env(team=team):
         text = identity.render("worker_cc")
-    # worker 要知道两个常见 --to 值
-    assert "--to user" in text
-    assert "--to manager" in text
+    assert "你不在群里说话" in text
+    assert 'claudeteam send manager worker_cc "<内容>"' in text
+    assert "不要用 `claudeteam say`" in text
 
 
 def test_identity_requires_to_explicit():
@@ -321,9 +335,8 @@ def test_identity_requires_to_explicit():
     with isolated_env(team=team):
         mgr = identity.render("manager")
         wkr = identity.render("worker_cc")
-    # 强约束句出现在两个 body 中
+    # 强约束句出现在 manager body（员工不再 say，见 forbids_group_chat）
     assert "必须显式带" in mgr or "必须" in mgr and "--to" in mgr
-    assert "必须显式带" in wkr or "必须" in wkr and "--to" in wkr
     # 不再有"省略等价"的豁免句
     assert "省略 `--to` 等价" not in mgr
     assert "省略 `--to` 等价" not in wkr
@@ -383,12 +396,10 @@ def test_init_prompt_teaches_to_explicit_say():
     say 例子。例子不带 --to → LLM 跟着省略。"""
     with isolated_env():
         prompt = identity.init_prompt("worker_cc")
-    # 例子带 --to user
-    assert "--to user" in prompt
-    # 强约束语出现
-    assert "MUST" in prompt or "必须" in prompt
-    # 提示 manager / user 两个目标
-    assert "manager" in prompt and "user" in prompt
+    # 2026-11-23: workers report to the manager, never the group
+    assert 'claudeteam send manager worker_cc' in prompt
+    assert "NOT the group chat" in prompt
+    assert "Never use `claudeteam say`" in prompt
 
 
 def test_init_prompt_manager_targets_user_only_in_hint():
@@ -409,8 +420,8 @@ def test_init_prompt_teaches_inbox_processing_after_R168():
         prompt = identity.init_prompt("worker_cc")
         # Per-message processing instruction
         assert "For EACH unread inbox message" in prompt
-        # Tells agent to use claudeteam say for status reports
-        assert "claudeteam say worker_cc" in prompt
+        # Status reports go to the manager (workers don't post in group)
+        assert "claudeteam send manager worker_cc" in prompt
         # Tells agent to mark each message read
         assert "claudeteam read" in prompt
 

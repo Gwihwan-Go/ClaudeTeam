@@ -63,6 +63,15 @@ def _role_of(name: str) -> str:
         return "user"
     if name.startswith("worker"):
         return "worker"
+    # Any other agent in the team roster is a worker too (marketer, pm,
+    # cline, ...). Without this, `worker_to_user = false` only silenced
+    # agents literally named worker_* and everyone else slipped through
+    # as "user_to_user" (2026-11-23).
+    try:
+        if name in (config.load_team().get("agents") or {}):
+            return "worker"
+    except Exception:
+        pass
     return "user"
 
 
