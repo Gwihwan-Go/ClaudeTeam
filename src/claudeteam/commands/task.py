@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+from claudeteam.agents import identity
 from claudeteam.store import local_facts, tasks
 from claudeteam.util import (
     error_exit, fmt_time_ms, maybe_print_help, pop_bool_flag, pop_flag,
@@ -35,47 +36,34 @@ USAGE = (
 )
 
 
-def _refresh_anchor(*agents: str) -> None:
-    """Re-project the on-disk native-memory anchor for the affected
-    assignee(s) after a task transition, so an already-online worker
-    doesn't keep a stale (or completed-task) anchor across /compact.
-    Best-effort + only rewrites when the projection changed (see
-    identity.refresh_native_memory).
-
-    The disk rewrite only reaches the *running* agent for CLIs that
-    re-read their native file mid-session (claude-code, gemini). CLIs that
-    load it once at startup (codex/qwen/kimi) won't see the new anchor, so
-    for them we additionally push a best-effort reidentify into an idle
-    pane — see `_reidentify_stale_anchor`.
-
-    Lazy import mirrors the registry's cycle-avoidance discipline."""
-    from claudeteam.agents import identity
-    seen: set[str] = set()
-    for a in agents:
-        if a and a not in seen:
-            seen.add(a)
-            identity.refresh_native_memory(a)
-            _reidentify_stale_anchor(a)
+def _task_anchors(*agents: str) -> dict[str, str]:
+    return {agent: identity._render_intent_anchor(agent)
+            for agent in dict.fromkeys(agents) if agent}
 
 
-def _reidentify_stale_anchor(agent: str) -> None:
-    """For a CLI whose native memory file is NOT re-read mid-session
-    (codex/qwen/kimi), the disk anchor rewrite never reaches the running
-    agent — so re-inject the identity init prompt, which carries the live
-    intent anchor inline. Only into an *idle* pane (ready and not busy) so
-    we never derail an agent mid-turn.
+def _refresh_anchor(agent: str, previous: str | None, *,
+                    receipt_id: str = "") -> None:
+    """Refresh disk context and push only the task update to an idle pane."""
+    identity.refresh_native_memory(agent)
+    current = identity._render_intent_anchor(agent)
+    updates = []
+    if current != previous:
+        updates.append(
+            f"任务锚点已更新，以下内容取代先前的任务锚点。\n\n{current}"
+            if current else "当前没有有效的任务锚点，先前的任务锚点已失效。"
+        )
+    if receipt_id:
+        updates.append(f"任务审批结果已写入收件箱（{receipt_id}）。"
+                       f"请用 `claudeteam inbox {agent}` 查看该条结果，"
+                       f"处理后运行 `claudeteam read {receipt_id}`。")
+    if updates:
+        _notify_idle_agent(agent, "\n\n".join(updates))
 
-    Entirely best-effort: any failure (no tmux session, no pane, busy
-    pane, inject error, unknown agent/adapter) is swallowed so an anchor
-    refresh can never make the triggering `task` command fail.
 
-    Note: an agent running `claudeteam task done` on *itself* leaves its
-    own pane busy (it's mid-command), so the idle gate skips it — no
-    self-injection, no special case needed. Duplicate wakes (a task change
-    that also delivered a message) are tolerated on purpose: re-waking is
-    safer than a missed anchor, and dedup would need cross-process state."""
+def _notify_idle_agent(agent: str, message: str) -> None:
+    """Best-effort delivery for CLIs that load native memory once per session."""
     try:
-        from claudeteam.agents import adapter_for_agent, identity
+        from claudeteam.agents import adapter_for_agent
         from claudeteam.runtime import config, tmux, wake
         adapter = adapter_for_agent(agent)
         if adapter.native_memory_reloads():
@@ -86,8 +74,7 @@ def _reidentify_stale_anchor(agent: str) -> None:
             return
         if not wake.is_ready(target, adapter) or wake.is_busy(target, adapter):
             return  # idle gate: only inject at a quiet ready prompt
-        tmux.inject(target, identity.init_prompt(agent),
-                    submit_keys=adapter.submit_keys())
+        tmux.inject(target, message, submit_keys=adapter.submit_keys())
     except Exception:
         pass
 
@@ -118,12 +105,13 @@ def _cmd_create(rest: list[str]) -> int:
         return usage_error(USAGE)
     assignee = rest[0]
     title = " ".join(rest[1:])
+    previous = identity._render_intent_anchor(assignee)
     try:
         tid = tasks.create(assignee, title, description=desc, creator=by,
                            intent_id=intent_id)
     except ValueError as e:
         return error_exit(f"❌ {e}")
-    _refresh_anchor(assignee)
+    _refresh_anchor(assignee, previous)
     print(f"✅ created {tid}: {title} → {assignee}")
     return 0
 
@@ -137,6 +125,8 @@ def _cmd_update(rest: list[str]) -> int:
         return usage_error(USAGE)
     tid = rest[0]
     before = tasks.get(tid)
+    old_assignee = before["assignee"] if before else ""
+    previous = _task_anchors(old_assignee, assignee or "")
     try:
         ok = tasks.update(tid, status=status, assignee=assignee,
                           title=title, description=desc)
@@ -147,8 +137,10 @@ def _cmd_update(rest: list[str]) -> int:
     after = tasks.get(tid)
     # status flips and reassignment both reshape the anchor; a reassign
     # moves it between two agents, so refresh both old and new owner.
-    _refresh_anchor(before["assignee"] if before else "",
-                    after["assignee"] if after else "")
+    new_assignee = after["assignee"] if after else ""
+    for agent in dict.fromkeys((old_assignee, new_assignee)):
+        if agent:
+            _refresh_anchor(agent, previous.get(agent))
     print(f"✅ updated {tid}")
     return 0
 
@@ -192,6 +184,8 @@ def _cmd_pause(rest: list[str]) -> int:
     if len(rest) < 1:
         return usage_error(USAGE)
     tid = rest[0]
+    before = tasks.get(tid) or {}
+    previous = _task_anchors(before.get("assignee", ""))
     if not tasks.pause(tid, awaiting=awaiting, approval_note=note, paused_by=by):
         return error_exit(f"❌ cannot pause {tid} (missing or not 进行中)")
     t = tasks.get(tid)
@@ -199,7 +193,7 @@ def _cmd_pause(rest: list[str]) -> int:
                            f"{tid} 进行中→需审批 (await {awaiting}): {note}", ref=tid)
     local_facts.append_message(awaiting, by or t["assignee"],
                                note or f"{tid} 需审批", priority="高", task_id=tid)
-    _refresh_anchor(t["assignee"])
+    _refresh_anchor(t["assignee"], previous.get(t["assignee"]))
     print(f"⏸️  {tid} 需审批 — awaiting {awaiting}")
     return 0
 
@@ -210,6 +204,8 @@ def _cmd_approve(rest: list[str]) -> int:
     if len(rest) < 1:
         return usage_error(USAGE)
     tid = rest[0]
+    before = tasks.get(tid) or {}
+    previous = _task_anchors(before.get("assignee", ""))
     if not tasks.approve(tid, done=done, note=note):
         return error_exit(f"❌ cannot approve {tid} (not 需审批)")
     t = tasks.get(tid)
@@ -220,10 +216,11 @@ def _cmd_approve(rest: list[str]) -> int:
     suffix = f": {note}" if note else ""
     local_facts.append_log(t["assignee"], "task_transition",
                            f"{tid} 需审批→{t['status']} (approved){suffix}", ref=tid)
-    local_facts.append_message(t["assignee"], "user",
-                               f"{tid} 已批准{'并完成' if done else '·继续'}{suffix}",
-                               task_id=tid)
-    _refresh_anchor(t["assignee"])
+    receipt_id = local_facts.append_message(
+        t["assignee"], "user",
+        f"{tid} 已批准{'并完成' if done else '·继续'}{suffix}", task_id=tid,
+    )
+    _refresh_anchor(t["assignee"], previous.get(t["assignee"]), receipt_id=receipt_id)
     print(f"✅ approved {tid} → {t['status']}")
     return 0
 
@@ -234,15 +231,18 @@ def _cmd_reject(rest: list[str]) -> int:
         return usage_error(USAGE)
     tid = rest[0]
     feedback = " ".join(rest[1:])
+    before = tasks.get(tid) or {}
+    previous = _task_anchors(before.get("assignee", ""))
     if not tasks.reject(tid, feedback=feedback, cancel=cancel):
         return error_exit(f"❌ cannot reject {tid} (not 需审批)")
     t = tasks.get(tid)
     verb = "已取消" if cancel else "打回"
     local_facts.append_log(t["assignee"], "task_transition",
                            f"{tid} 需审批→{t['status']} ({verb}): {feedback}", ref=tid)
-    local_facts.append_message(t["assignee"], "user",
-                               f"{tid} {verb}: {feedback}", task_id=tid)
-    _refresh_anchor(t["assignee"])
+    receipt_id = local_facts.append_message(
+        t["assignee"], "user", f"{tid} {verb}: {feedback}", task_id=tid,
+    )
+    _refresh_anchor(t["assignee"], previous.get(t["assignee"]), receipt_id=receipt_id)
     print(f"↩️  rejected {tid} → {t['status']}")
     return 0
 

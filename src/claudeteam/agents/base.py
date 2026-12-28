@@ -72,8 +72,8 @@ class CliAdapter(ABC):
 
         Default False: most CLIs only load the file once at session start
         and never re-read it, so a mid-session anchor rewrite is invisible
-        to the live context. Such CLIs need a reidentify re-inject to push
-        a refreshed anchor (see `commands.task._refresh_anchor`). claude-code
+        to the live context. ClaudeTeam sends changed anchors to idle panes
+        for those CLIs (see `commands.task._refresh_anchor`). claude-code
         (re-reads CLAUDE.md after /compact) and gemini (every-prompt +
         /memory reload) override to True.
         """
