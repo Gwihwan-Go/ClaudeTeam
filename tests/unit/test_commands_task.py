@@ -344,98 +344,122 @@ def test_task_update_cannot_force_into_suspend_via_cli():
         assert tasks.get("T-1")["status"] == "进行中"
 
 
-# ── reidentify fallback (G) ───────────────────────────────────────
-# _refresh_anchor calls _reidentify_stale_anchor for every affected
-# assignee. For CLIs that re-read their native file mid-session
-# (claude/gemini) it's a no-op; for the rest (codex/qwen/kimi) it
-# pushes init_prompt into an *idle* pane so the live intent anchor
-# reaches an agent that won't re-read disk. Everything is best-effort:
-# no failure mode may bubble up and fail the triggering task command.
+# ── live task updates ─────────────────────────────────────────────
 
 
 def _capture_injects():
-    """Return (sink, fake_inject) recording every tmux.inject call."""
+    """Return (sink, fake_inject) recording every wake.inject_and_confirm call."""
     sink: list[dict] = []
 
-    def fake_inject(target, text, *, submit_keys=None):
-        sink.append({"target": target, "text": text, "submit_keys": submit_keys})
+    def fake_inject(target, adapter, text):
+        sink.append({"target": target, "text": text, "submit_keys": adapter.submit_keys()})
 
     return sink, fake_inject
 
 
-def test_reidentify_stale_anchor_skips_reloading_cli():
+def test_notify_idle_agent_skips_reloading_cli():
     """claude-code re-reads its native file after /compact, so the disk
     rewrite already reaches it — no pane inject."""
     with isolated_env(team={"agents": {"worker_cc": {"cli": "claude-code"}}}):
         sink, fake_inject = _capture_injects()
-        with attr_patch(tmux_mod, inject=fake_inject,
-                        has_session=lambda s: True,
+        with attr_patch(wake_mod, inject_and_confirm=fake_inject), \
+             attr_patch(tmux_mod, has_session=lambda s: True,
                         has_window=lambda t: True), \
-             attr_patch(wake_mod, is_ready=lambda t, a: True):
-            task_cmd._reidentify_stale_anchor("worker_cc")
+             attr_patch(pp_mod, probe=lambda t: pp_mod.IDLE):
+            task_cmd._notify_idle_agent("worker_cc", "task update")
         assert sink == []
 
 
-def test_reidentify_stale_anchor_injects_into_idle_non_reloading_pane():
-    """codex does NOT re-read mid-session → an idle ready pane gets the
-    init prompt re-injected (carrying the live anchor inline)."""
+def test_codex_gets_changed_anchor_and_approval_without_initialization():
     with isolated_env(team={"agents": {"worker_codex": {"cli": "codex-cli"}}}):
+        intent_id = tasks.create_intent("将结账改为两步")
+        task_id = tasks.create("worker_codex", "结账", intent_id=intent_id)
         sink, fake_inject = _capture_injects()
-        with attr_patch(tmux_mod, inject=fake_inject,
-                        has_session=lambda s: True,
+        with attr_patch(wake_mod, inject_and_confirm=fake_inject), \
+             attr_patch(tmux_mod, has_session=lambda s: True,
                         has_window=lambda t: True), \
              attr_patch(pp_mod, probe=lambda t: pp_mod.IDLE):
-            task_cmd._reidentify_stale_anchor("worker_codex")
-        assert len(sink) == 1
-        assert sink[0]["target"].window == "worker_codex"
-        assert sink[0]["text"]            # non-empty init prompt
-        assert sink[0]["submit_keys"]     # codex submit keys threaded through
+            assert run_cli(["task", "update", task_id, "--status", "进行中"])[0] == 0
+            assert run_cli(["task", "update", task_id, "--title", "更新标题"])[0] == 0
+            assert len(sink) == 1
+            assert tasks.pause(task_id, awaiting="user", approval_note="两步还是三步？")
+            assert run_cli(["task", "approve", task_id, "--note", "两步"])[0] == 0
+            assert run_cli(["task", "done", task_id])[0] == 0
+        assert len(sink) == 3
+        assert all(item["target"].window == "worker_codex" for item in sink)
+        assert all(item["submit_keys"] for item in sink)
+        assert "将结账改为两步" in sink[0]["text"]
+        assert "Latest verdict：两步" in sink[1]["text"]
+        receipt = local_facts.list_messages("worker_codex")[0]
+        assert receipt["local_id"] in sink[1]["text"]
+        assert "先前的任务锚点已失效" in sink[2]["text"]
+        for item in sink:
+            assert "You are worker_codex" not in item["text"]
+            assert "claudeteam status" not in item["text"]
+            assert "For EACH unread inbox message" not in item["text"]
 
 
-def test_reidentify_stale_anchor_skips_busy_pane():
+def test_notify_idle_agent_skips_busy_pane():
     """A busy pane (mid-turn) must never be derailed — idle gate refuses."""
     with isolated_env(team={"agents": {"worker_codex": {"cli": "codex-cli"}}}):
         sink, fake_inject = _capture_injects()
-        with attr_patch(tmux_mod, inject=fake_inject,
-                        has_session=lambda s: True,
+        with attr_patch(wake_mod, inject_and_confirm=fake_inject), \
+             attr_patch(tmux_mod, has_session=lambda s: True,
                         has_window=lambda t: True), \
              attr_patch(pp_mod, probe=lambda t: pp_mod.BUSY):
-            task_cmd._reidentify_stale_anchor("worker_codex")
+            task_cmd._notify_idle_agent("worker_codex", "task update")
         assert sink == []
 
 
-def test_reidentify_stale_anchor_skips_when_not_ready():
-    """Dormant / dead pane (probe != IDLE) → nothing to inject into."""
+def test_codex_receives_approval_for_task_without_intent_anchor():
+    with isolated_env(team={"agents": {"worker_codex": {"cli": "codex-cli"}}}):
+        task_id = tasks.create("worker_codex", "结账")
+        assert tasks.update(task_id, status="进行中")
+        assert tasks.pause(task_id, awaiting="user", approval_note="需要审批")
+        sink, fake_inject = _capture_injects()
+        with attr_patch(wake_mod, inject_and_confirm=fake_inject), \
+             attr_patch(tmux_mod, has_session=lambda s: True,
+                        has_window=lambda t: True), \
+             attr_patch(pp_mod, probe=lambda t: pp_mod.IDLE):
+            assert run_cli(["task", "approve", task_id, "--done"])[0] == 0
+        assert len(sink) == 1
+        receipt = local_facts.list_messages("worker_codex")[0]
+        assert f'claudeteam read {receipt["local_id"]}' in sink[0]["text"]
+        assert "任务锚点" not in sink[0]["text"]
+
+
+def test_notify_idle_agent_skips_when_not_ready():
+    """No ready marker (dormant / dead pane) → nothing to inject into."""
     with isolated_env(team={"agents": {"worker_codex": {"cli": "codex-cli"}}}):
         sink, fake_inject = _capture_injects()
-        with attr_patch(tmux_mod, inject=fake_inject,
-                        has_session=lambda s: True,
+        with attr_patch(wake_mod, inject_and_confirm=fake_inject), \
+             attr_patch(tmux_mod, has_session=lambda s: True,
                         has_window=lambda t: True), \
              attr_patch(pp_mod, probe=lambda t: pp_mod.DEAD):
-            task_cmd._reidentify_stale_anchor("worker_codex")
+            task_cmd._notify_idle_agent("worker_codex", "task update")
         assert sink == []
 
 
-def test_reidentify_stale_anchor_best_effort_when_no_session():
+def test_notify_idle_agent_best_effort_when_no_session():
     """No tmux session yet (agents not started) → silent no-op, no raise."""
     with isolated_env(team={"agents": {"worker_codex": {"cli": "codex-cli"}}}):
         sink, fake_inject = _capture_injects()
-        with attr_patch(tmux_mod, inject=fake_inject,
-                        has_session=lambda s: False,
+        with attr_patch(wake_mod, inject_and_confirm=fake_inject), \
+             attr_patch(tmux_mod, has_session=lambda s: False,
                         has_window=lambda t: True), \
-             attr_patch(wake_mod, is_ready=lambda t, a: True):
-            task_cmd._reidentify_stale_anchor("worker_codex")
+             attr_patch(pp_mod, probe=lambda t: pp_mod.IDLE):
+            task_cmd._notify_idle_agent("worker_codex", "task update")
         assert sink == []
 
 
-def test_reidentify_stale_anchor_swallows_unknown_agent():
+def test_notify_idle_agent_swallows_unknown_agent():
     """A ghost agent (not in team.json) makes adapter_for_agent raise
     KeyError; best-effort contract swallows it so the task command that
     triggered the refresh still succeeds."""
     with isolated_env(team={"agents": {"worker_codex": {"cli": "codex-cli"}}}):
         sink, fake_inject = _capture_injects()
-        with attr_patch(tmux_mod, inject=fake_inject):
-            task_cmd._reidentify_stale_anchor("ghost")   # must not raise
+        with attr_patch(wake_mod, inject_and_confirm=fake_inject):
+            task_cmd._notify_idle_agent("ghost", "task update")   # must not raise
         assert sink == []
 
 
